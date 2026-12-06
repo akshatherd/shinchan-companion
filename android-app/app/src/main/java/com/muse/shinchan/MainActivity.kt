@@ -352,5 +352,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() { refreshJob?.cancel(); scope.cancel(); healthClient.dispatcher.executorService.shutdown(); healthClient.connectionPool.evictAll(); super.onDestroy() }
 
-    companion object { const val ACTION_VOICE_PROMPT = "com.muse.shinchan.VOICE_PROMPT" }
+    companion object {
+        const val ACTION_VOICE_PROMPT = "com.muse.shinchan.VOICE_PROMPT"
+        const val ACTION_OVERLAY_MENU = "com.muse.shinchan.OVERLAY_MENU"
+    }
 }

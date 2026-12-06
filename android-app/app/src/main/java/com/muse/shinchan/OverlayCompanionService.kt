@@ -1,6 +1,7 @@
 package com.muse.shinchan
 
 import android.Manifest
+import android.content.Context
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -52,6 +53,7 @@ import java.util.Locale
 import java.util.ArrayDeque
 
 class OverlayCompanionService : LifecycleService() {
+    private enum class VoiceState { IDLE, LISTENING, THINKING, SPEAKING, EXECUTING }
     private lateinit var windowManager: WindowManager
     private lateinit var web: WebView
     private lateinit var params: WindowManager.LayoutParams
@@ -83,6 +85,11 @@ class OverlayCompanionService : LifecycleService() {
     @Volatile private var bridgeJsSeen = false
     @Volatile private var eventBridgeSeen = false
     @Volatile private var ttsReady = false
+    @Volatile private var voiceState = VoiceState.IDLE
+    @Volatile private var followUpDeadline = 0L
+    @Volatile private var activeRecognitionIsFollowUp = false
+    private var speechRetry: Runnable? = null
+    private var speechSessionId = 0L
     @Volatile private var pendingActionPlan: JSONObject? = null
     @Volatile private var actionInProgress = false
     private val llmClient = OkHttpClient.Builder().callTimeout(18, java.util.concurrent.TimeUnit.SECONDS).build()
@@ -132,18 +139,30 @@ class OverlayCompanionService : LifecycleService() {
                 if (ttsReady) textToSpeech?.language = Locale.US
                 MuseLog.writeTagged(this, "SHN_TTS", if (ttsReady) "TTS initialized with ${textToSpeech?.voice?.name}" else "TTS initialization failed or no voice installed")
                 textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) { postToPage(JSONObject().put("type", "VOICE_PROGRESS").put("event", "onTtsStart")); MuseLog.writeTagged(this@OverlayCompanionService, "SHN_TTS", "speech started") }
-                    override fun onDone(utteranceId: String?) {
-                        postToPage(JSONObject().put("type", "VOICE_PROGRESS").put("event", "onTtsDone")); abandonSpeechFocus()
-                        MuseLog.writeTagged(this@OverlayCompanionService, "SHN_TTS", "speech completed")
-                        if (followUpListening) {
-                            followUpListening = false
-                            followUpTimeout = Runnable { speechRecognizer?.cancel(); speechRecognizer?.destroy(); speechRecognizer = null; dispatchAutonomyEvent(JSONObject().put("type", "LISTENING_END")) }
-                            startVoiceInput(isFollowUp = true)
-                            idleHandler.postDelayed(followUpTimeout!!, 6_000)
+                    override fun onStart(utteranceId: String?) {
+                        idleHandler.post {
+                            voiceState = VoiceState.SPEAKING
+                            postToPage(JSONObject().put("type", "VOICE_PROGRESS").put("event", "onTtsStart"))
+                            MuseLog.writeTagged(this@OverlayCompanionService, "SHN_TTS", "speech started")
                         }
                     }
-                    override fun onError(utteranceId: String?) { postToPage(JSONObject().put("type", "VOICE_PROGRESS").put("event", "onTtsError")); abandonSpeechFocus(); MuseLog.writeTagged(this@OverlayCompanionService, "SHN_TTS", "speech playback failed") }
+                    override fun onDone(utteranceId: String?) {
+                        idleHandler.post {
+                            postToPage(JSONObject().put("type", "VOICE_PROGRESS").put("event", "onTtsDone"))
+                            abandonSpeechFocus()
+                            MuseLog.writeTagged(this@OverlayCompanionService, "SHN_TTS", "speech completed")
+                            if (voiceState == VoiceState.SPEAKING) openFollowUpWindow()
+                        }
+                    }
+                    override fun onError(utteranceId: String?) {
+                        idleHandler.post {
+                            postToPage(JSONObject().put("type", "VOICE_PROGRESS").put("event", "onTtsError"))
+                            abandonSpeechFocus()
+                            MuseLog.writeTagged(this@OverlayCompanionService, "SHN_TTS", "speech playback failed")
+                            voiceState = VoiceState.IDLE
+                            postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "IDLE"))
+                        }
+                    }
                 })
             }
             idleHandler.postDelayed(autonomyTick, 5_000)
@@ -298,6 +317,7 @@ class OverlayCompanionService : LifecycleService() {
     private fun onNativeTap(rawX: Float, rawY: Float) {
         nativeTouchSeen = true
         MuseLog.writeTagged(this, "SHN_TOUCH", "native tap at (${rawX.toInt()},${rawY.toInt()}); forwarded to overlay page")
+        postToPage(JSONObject().put("type", "VOICE_INTERRUPTED"))
         postGestureToPage("onTap", JSONObject().put("x", rawX).put("y", rawY))
         startVoiceInput()
     }
@@ -496,22 +516,61 @@ class OverlayCompanionService : LifecycleService() {
         }
     }
 
-    fun startVoiceInput() {
+    fun startVoiceInput(isFollowUp: Boolean = false) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            idleHandler.post { startVoiceInput(isFollowUp) }
+            return
+        }
         lastActivityAt = System.currentTimeMillis()
+        if (voiceState == VoiceState.LISTENING) {
+            MuseLog.writeTagged(this, "SHN_STT", "ignored duplicate listen request")
+            return
+        }
+        if (voiceState == VoiceState.THINKING) {
+            MuseLog.writeTagged(this, "SHN_STT", "ignored listen request while a reply is pending")
+            return
+        }
+        if (isFollowUp && (!followUpListening || System.currentTimeMillis() >= followUpDeadline)) return
+        if (!isFollowUp) closeFollowUpWindow()
+        speechRetry?.let(idleHandler::removeCallbacks)
+        speechRetry = null
+        if (voiceState == VoiceState.SPEAKING) {
+            textToSpeech?.stop()
+            abandonSpeechFocus()
+        }
+        disposeSpeechRecognizer(cancel = true)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || !SpeechRecognizer.isRecognitionAvailable(this)) {
-            openVoiceTextPrompt(); return
+            voiceState = VoiceState.IDLE
+            val reason = if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) "Microphone permission is off. Enable it in Shinchan MUSE settings." else "No speech recognition engine is installed. You can type a message in Shinchan MUSE."
+            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", reason))
+            MuseLog.writeTagged(this, "SHN_STT", reason)
+            openVoiceTextPrompt()
+            return
         }
         try {
-            speechRecognizer?.destroy()
+            activeRecognitionIsFollowUp = isFollowUp
+            voiceState = VoiceState.LISTENING
+            postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "LISTENING"))
+            MuseLog.writeTagged(this, "SHN_STT", "starting one-shot recognition followUp=$isFollowUp")
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: android.os.Bundle?) { dispatchAutonomyEvent(JSONObject().put("type", "LISTENING")) }
+                    override fun onReadyForSpeech(params: android.os.Bundle?) {
+                        voiceState = VoiceState.LISTENING
+                        dispatchAutonomyEvent(JSONObject().put("type", "LISTENING").put("followUp", isFollowUp))
+                    }
                     override fun onResults(results: android.os.Bundle?) {
                         val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                        if (spoken.isBlank()) speakReply(localReply("")) else handleUtterance(spoken)
-                        speechRecognizer?.destroy(); speechRecognizer = null
+                        disposeSpeechRecognizer(cancel = false)
+                        if (spoken.isBlank()) onRecognitionFailure(SpeechRecognizer.ERROR_NO_MATCH, isFollowUp)
+                        else {
+                            if (isFollowUp) closeFollowUpWindow()
+                            handleUtterance(spoken)
+                        }
                     }
-                    override fun onError(error: Int) { MuseLog.write(this@OverlayCompanionService, "Speech recognition unavailable ($error)"); speechRecognizer?.destroy(); speechRecognizer = null; openVoiceTextPrompt() }
+                    override fun onError(error: Int) {
+                        disposeSpeechRecognizer(cancel = false)
+                        onRecognitionFailure(error, isFollowUp)
+                    }
                     override fun onBeginningOfSpeech() { }
                     override fun onRmsChanged(rmsdB: Float) { }
                     override fun onBufferReceived(buffer: ByteArray?) { }
@@ -521,17 +580,107 @@ class OverlayCompanionService : LifecycleService() {
                 })
                 startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply { putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM); putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN"); putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to Shinchan") })
             }
-            dispatchAutonomyEvent(JSONObject().put("type", "LISTENING"))
-        } catch (error: Exception) { MuseLog.write(this, "Could not start speech recognition: ${error.message}", error); openVoiceTextPrompt() }
+        } catch (error: Exception) {
+            disposeSpeechRecognizer(cancel = true)
+            voiceState = VoiceState.IDLE
+            MuseLog.writeTagged(this, "SHN_STT", "could not start recognition: ${error.message}", error)
+            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "I couldn't start listening. Tap me to try again."))
+        }
+    }
+
+    private fun onRecognitionFailure(error: Int, wasFollowUp: Boolean) {
+        val now = System.currentTimeMillis()
+        val retryable = error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+        val labels = mapOf(
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY to "recognizer busy",
+            SpeechRecognizer.ERROR_NO_MATCH to "no speech matched",
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT to "speech timed out",
+            SpeechRecognizer.ERROR_NETWORK to "recognition network unavailable",
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT to "recognition network timed out",
+            SpeechRecognizer.ERROR_AUDIO to "microphone audio error",
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS to "microphone permission denied",
+            SpeechRecognizer.ERROR_CLIENT to "recognizer client error",
+            SpeechRecognizer.ERROR_SERVER to "recognition server error"
+        )
+        MuseLog.writeTagged(this, "SHN_STT", "recognition error=${labels[error] ?: "code $error"}; followUp=$wasFollowUp")
+        voiceState = VoiceState.IDLE
+        if (wasFollowUp && retryable && followUpListening && now + SPEECH_RETRY_MS < followUpDeadline) {
+            scheduleFollowUpRetry()
+        } else {
+            if (wasFollowUp) closeFollowUpWindow()
+            val message = when (error) {
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is off. Enable it in Shinchan MUSE settings."
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition has no network right now. Try again when connected."
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I didn't catch that. Tap Shinchan when you're ready to try again."
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "The speech service is busy. Wait a moment, then tap Shinchan again."
+                else -> "I couldn't hear that clearly. Tap Shinchan to try again."
+            }
+            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", message))
+        }
+    }
+
+    private fun disposeSpeechRecognizer(cancel: Boolean) {
+        val recognizer = speechRecognizer ?: return
+        speechRecognizer = null
+        runCatching { if (cancel) recognizer.cancel() }
+        runCatching { recognizer.destroy() }
+    }
+
+    private fun openFollowUpWindow() {
+        closeFollowUpWindow()
+        followUpListening = true
+        followUpDeadline = System.currentTimeMillis() + FOLLOW_UP_WINDOW_MS
+        followUpTimeout = Runnable {
+            disposeSpeechRecognizer(cancel = true)
+            closeFollowUpWindow()
+            voiceState = VoiceState.IDLE
+            postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "IDLE"))
+        }
+        idleHandler.postDelayed(followUpTimeout!!, FOLLOW_UP_WINDOW_MS)
+        speechRetry = Runnable { speechRetry = null; if (followUpListening) startVoiceInput(isFollowUp = true) }
+        idleHandler.postDelayed(speechRetry!!, 350)
+    }
+
+    private fun scheduleFollowUpRetry() {
+        if (speechRetry != null) return
+        speechRetry = Runnable {
+            speechRetry = null
+            if (followUpListening && System.currentTimeMillis() < followUpDeadline && voiceState != VoiceState.SPEAKING) startVoiceInput(isFollowUp = true)
+        }
+        idleHandler.postDelayed(speechRetry!!, SPEECH_RETRY_MS)
+    }
+
+    private fun closeFollowUpWindow() {
+        followUpListening = false
+        followUpDeadline = 0L
+        speechRetry?.let(idleHandler::removeCallbacks)
+        speechRetry = null
+        followUpTimeout?.let(idleHandler::removeCallbacks)
+        followUpTimeout = null
     }
 
     fun handleUtterance(text: String) {
         lastActivityAt = System.currentTimeMillis()
         pendingUtterance = text
-        if (BrainSocket.connectionStatus == "Connected") {
-            sendJson(JSONObject().put("type", "CHAT").put("text", text).put("userId", "local"))
-            web.postDelayed({ if (pendingUtterance == text) { pendingUtterance = null; requestStandaloneReply(text) } }, 6500)
-        } else requestStandaloneReply(text)
+        closeFollowUpWindow()
+        voiceState = VoiceState.THINKING
+        postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "THINKING"))
+        val match = Regex("^(?:hey\\s+)?shinchan\\b[\\s,!.:-]*(.*)$", RegexOption.IGNORE_CASE).matchEntire(text.trim())
+        val command = if (match != null) match.groupValues[1].trim() else text.trim()
+        if (match != null) {
+            postToPage(JSONObject().put("type", "VOICE_WAKE_WORD").put("heard", text))
+            dispatchAutonomyEvent(JSONObject().put("type", "WAKE_WORD"))
+        }
+        postToPage(JSONObject().put("type", "VOICE_TRANSCRIPT").put("text", command).put("heard", text))
+        MuseLog.writeTagged(this, "SHN_STT", "transcript delivered to page (${command.length} chars)")
+        if (command.isBlank() && match != null) {
+            followUpListening = true
+            followUpDeadline = System.currentTimeMillis() + FOLLOW_UP_WINDOW_MS
+            speechRetry = Runnable { speechRetry = null; if (followUpListening) startVoiceInput(isFollowUp = true) }
+            idleHandler.postDelayed(speechRetry!!, 450)
+            followUpTimeout = Runnable { disposeSpeechRecognizer(cancel = true); closeFollowUpWindow(); voiceState = VoiceState.IDLE }
+            idleHandler.postDelayed(followUpTimeout!!, FOLLOW_UP_WINDOW_MS)
+        }
     }
 
     private fun openVoiceTextPrompt() {
@@ -590,12 +739,81 @@ class OverlayCompanionService : LifecycleService() {
 
     private fun speakReply(text: String) {
         pendingUtterance = null
+        idleHandler.post { startNativeSpeech(text) }
+    }
+
+    fun speakNative(text: String): Boolean {
+        if (!ttsReady) return false
+        speakReply(text.take(240))
+        return true
+    }
+
+    fun beginExternalSpeech() {
+        idleHandler.post {
+            closeFollowUpWindow()
+            disposeSpeechRecognizer(cancel = true)
+            voiceState = VoiceState.SPEAKING
+            requestSpeechFocus()
+            MuseLog.writeTagged(this, "SHN_TTS", "Web audio playback began")
+        }
+    }
+
+    fun finishExternalSpeech() {
+        idleHandler.post {
+            if (voiceState == VoiceState.SPEAKING) {
+                abandonSpeechFocus()
+                MuseLog.writeTagged(this, "SHN_TTS", "Web audio playback completed")
+                openFollowUpWindow()
+            }
+        }
+    }
+
+    private fun startNativeSpeech(text: String) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) { idleHandler.post { startNativeSpeech(text) }; return }
+        closeFollowUpWindow()
+        disposeSpeechRecognizer(cancel = true)
+        voiceState = VoiceState.SPEAKING
+        if (!ttsReady || textToSpeech == null) {
+            voiceState = VoiceState.IDLE
+            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "I can show the reply, but Android has no speech voice installed."))
+            MuseLog.writeTagged(this, "SHN_TTS", "native TTS unavailable; reply remains visible")
+            return
+        }
+        requestSpeechFocus()
         val dispatch = Runnable {
             postToPage(JSONObject().put("type", "VOICE_REPLY").put("text", text.take(110)))
-            textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "shinchan-reply")
+            val id = "shinchan-reply-${++speechSessionId}"
+            val result = textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) ?: TextToSpeech.ERROR
+            if (result == TextToSpeech.ERROR) {
+                abandonSpeechFocus()
+                voiceState = VoiceState.IDLE
+                postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "I can show the reply, but Android couldn't play speech."))
+                MuseLog.writeTagged(this, "SHN_TTS", "TextToSpeech.speak returned ERROR")
+            }
         }
         if (::web.isInitialized) web.post(dispatch) else idleHandler.post(dispatch)
     }
+
+    private fun requestSpeechFocus() {
+        val manager = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val request = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setOnAudioFocusChangeListener { }
+                .build().also { audioFocusRequest = it }
+            val result = manager.requestAudioFocus(request)
+            MuseLog.writeTagged(this, "SHN_TTS", "audio focus ${if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "granted" else "denied"}")
+        }
+    }
+
+    private fun abandonSpeechFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { request -> audioManager?.abandonAudioFocusRequest(request) }
+        }
+        audioFocusRequest = null
+    }
+
+    fun brainServerUrl(): String = getSharedPreferences("muse", MODE_PRIVATE).getString("serverUrl", "ws://10.0.2.2:8000/ws/companion").orEmpty()
 
     fun mapOverlayPoint(x: Float, y: Float): Pair<Float, Float> {
         val density = resources.displayMetrics.density
@@ -653,9 +871,12 @@ class OverlayCompanionService : LifecycleService() {
         OverlayHolder.service = null
         BrainSocket.close()
         idleHandler.removeCallbacksAndMessages(null)
+        disposeSpeechRecognizer(cancel = true)
+        closeFollowUpWindow()
         runCatching { unregisterReceiver(systemEvents) }
         speechRecognizer?.destroy(); speechRecognizer = null
         textToSpeech?.stop(); textToSpeech?.shutdown(); textToSpeech = null
+        abandonSpeechFocus()
         if (viewAttached) runCatching { windowManager.removeView(web) }
         if (::touchProxy.isInitialized) runCatching { windowManager.removeView(touchProxy) }
         viewAttached = false
@@ -673,7 +894,10 @@ class OverlayCompanionService : LifecycleService() {
     companion object {
         private const val CHANNEL_ID = "muse_overlay"
         private const val NOTIFICATION_ID = 41
+        private const val SPEECH_RETRY_MS = 2_200L
+        private const val FOLLOW_UP_WINDOW_MS = 6_000L
         const val ACTION_STOP = "com.muse.shinchan.STOP"
+        const val ACTION_OVERLAY_MENU = "com.muse.shinchan.OVERLAY_MENU"
         const val DEFAULT_WIDTH_DP = 180
         const val DEFAULT_HEIGHT_DP = 240
     }

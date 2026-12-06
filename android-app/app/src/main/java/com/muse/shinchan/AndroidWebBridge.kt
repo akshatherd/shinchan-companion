@@ -6,7 +6,11 @@ import org.json.JSONObject
 class AndroidWebBridge(private val service: OverlayCompanionService) {
     @JavascriptInterface fun pageReady() { service.markPageReady() }
     @JavascriptInterface fun healthPing(): String { MuseLog.writeTagged(service, "SHN_BRIDGE", "JS->Android healthPing succeeded"); return "ok" }
-    @JavascriptInterface fun reportPageTap(x: Float, y: Float) { MuseLog.writeTagged(service, "SHN_TOUCH", "page received tap at (${x.toInt()},${y.toInt()})") }
+    @JavascriptInterface fun reportPageTap(x: Float, y: Float) { service.recordPageTap(x, y) }
+    @JavascriptInterface fun getBrainServerUrl(): String = service.brainServerUrl()
+    @JavascriptInterface fun speak(text: String): Boolean = service.speakNative(text)
+    @JavascriptInterface fun beginWebSpeech() { service.beginExternalSpeech() }
+    @JavascriptInterface fun finishWebSpeech() { service.finishExternalSpeech() }
     @JavascriptInterface fun confirmTap(x: Float, y: Float) {
         MuseLog.writeTagged(service, "SHN_A11Y", "tap requested at (${x.toInt()},${y.toInt()})")
         val point = service.mapOverlayPoint(x, y)

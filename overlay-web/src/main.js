@@ -23,106 +23,223 @@ const shinchan = new ShinchanRigController(scene, camera);
 window.shinchan = shinchan;
 shinchan.loadModel('./models/shinchan.glb');
 
-const bubble = document.createElement('div');
-bubble.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);max-width:86vw;background:rgba(15,23,42,0.92);color:#fff;padding:8px 16px;border-radius:18px;font-family:system-ui,sans-serif;font-size:13px;font-weight:600;border:2px solid #facc15;box-shadow:0 6px 20px rgba(0,0,0,0.3);pointer-events:none;text-align:center;z-index:9999;opacity:0;transition:opacity 0.25s;';
+const bubble = document.createElement('section');
+bubble.id = 'shinchan-thought';
+bubble.setAttribute('role', 'status');
+bubble.setAttribute('aria-live', 'polite');
+bubble.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%) translateY(-5px);width:max-content;max-width:min(86vw,420px);background:rgba(15,23,42,.94);color:#fff;padding:9px 14px;border-radius:16px;font-family:system-ui,sans-serif;border:2px solid #facc15;box-shadow:0 6px 20px rgba(0,0,0,.3);pointer-events:none;text-align:left;z-index:9999;opacity:0;transition:opacity .2s,transform .2s;';
+bubble.innerHTML = '<div id="shinchan-thought-label" style="font-size:11px;letter-spacing:.04em;color:#fde68a;font-weight:700;margin-bottom:3px"></div><div id="shinchan-thought-text" style="font-size:14px;line-height:1.3;font-weight:600;overflow-wrap:anywhere"></div>';
 document.body.appendChild(bubble);
 
+let nativeBrainUrl = '';
+try { nativeBrainUrl = window.AndroidBridge?.getBrainServerUrl?.() || ''; } catch { nativeBrainUrl = ''; }
+let wsUrl = nativeBrainUrl || localStorage.getItem('BRAIN_WS_URL') || 'ws://127.0.0.1:8000/ws/companion';
+let httpBase = wsUrl.replace(/^ws/, 'http').replace(/\/ws\/companion.*$/, '');
+let currentAudio = null;
 let bubbleTimeout = null;
-function say(text, speakTts = true) {
-  bubble.textContent = text;
+let speechFallbackStarted = false;
+let pendingVoiceTimeout = null;
+let pendingVoiceText = '';
+
+function showThought(label, text, duration = 6000) {
+  bubble.querySelector('#shinchan-thought-label').textContent = String(label || 'Shinchan');
+  bubble.querySelector('#shinchan-thought-text').textContent = String(text || '').slice(0, 240);
   bubble.style.opacity = '1';
+  bubble.style.transform = 'translateX(-50%) translateY(0)';
   clearTimeout(bubbleTimeout);
-  bubbleTimeout = setTimeout(() => { bubble.style.opacity = '0'; }, 5500);
+  bubbleTimeout = setTimeout(() => {
+    bubble.style.opacity = '0';
+    bubble.style.transform = 'translateX(-50%) translateY(-5px)';
+  }, duration);
+}
 
-  shinchan.voiceLevel = 0.85;
-  setTimeout(() => { shinchan.voiceLevel = 0.0; }, Math.min(4500, Math.max(1500, text.length * 65)));
-
-  if (speakTts) {
-    if (window.AndroidBridge && window.AndroidBridge.speak) {
-      window.AndroidBridge.speak(text);
-    } else if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.pitch = 1.45; u.rate = 1.08;
-      window.speechSynthesis.speak(u);
-    }
+function fallbackSpeech(text) {
+  if (speechFallbackStarted) return;
+  speechFallbackStarted = true;
+  currentAudio = null;
+  if (window.AndroidBridge?.speak) {
+    const accepted = window.AndroidBridge.speak(text);
+    if (accepted === true) return;
   }
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.pitch = 1.35;
+    utterance.rate = 1.02;
+    utterance.onstart = () => { shinchan.voiceLevel = 0.95; };
+    utterance.onend = () => { shinchan.voiceLevel = 0; };
+    utterance.onerror = () => { shinchan.voiceLevel = 0; };
+    window.speechSynthesis.speak(utterance);
+  }
+}
+
+function say(text, speakTts = true) {
+  text = String(text || '').trim();
+  if (!text) return;
+  showThought('Shinchan says', text);
+
+  shinchan.voiceLevel = speakTts ? 0.2 : 0;
+  if (!speakTts) return;
+
+  speechFallbackStarted = false;
+  if (currentAudio) { currentAudio.pause(); currentAudio = null; }
+
+  const ttsUrl = `${httpBase}/api/tts?text=${encodeURIComponent(text)}`;
+  try {
+    const audio = new Audio(ttsUrl);
+    currentAudio = audio;
+    audio.onplay = () => { window.AndroidBridge?.beginWebSpeech?.(); shinchan.voiceLevel = 0.95; };
+    audio.onended = () => {
+      if (currentAudio === audio) currentAudio = null;
+      shinchan.voiceLevel = 0;
+      window.AndroidBridge?.finishWebSpeech?.();
+    };
+    audio.onerror = () => {
+      if (currentAudio === audio) fallbackSpeech(text);
+    };
+    audio.play().catch(() => fallbackSpeech(text));
+  } catch { fallbackSpeech(text); }
 }
 window.shinchanSay = say;
 
 let ws = null;
-let serverUrl = localStorage.getItem('BRAIN_WS_URL') || 'ws://127.0.0.1:8000/ws/companion';
-
 function connectBrain(url) {
   if (url) {
-    serverUrl = url;
-    localStorage.setItem('BRAIN_WS_URL', url);
+    wsUrl = url;
+    httpBase = wsUrl.replace(/^ws/, 'http').replace(/\/ws\/companion.*$/, '');
+    localStorage.setItem('BRAIN_WS_URL', wsUrl);
   }
   try {
-    ws = new WebSocket(serverUrl);
-    ws.onopen = () => say('Buri Buri! Brain connected! Say "Shinchan" anytime!', false);
+    ws = new WebSocket(wsUrl);
+    ws.onopen = () => {
+      say('Buri Buri! Shinchan AI Ready!', false);
+      if (pendingVoiceText) transmitVoiceCommand(pendingVoiceText);
+    };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        handleBrainCommand(msg);
+        handleBrainMessage(msg);
       } catch (e) {}
     };
-    ws.onclose = () => setTimeout(() => connectBrain(), 6000);
+    ws.onclose = () => {
+      if (pendingVoiceTimeout) {
+        clearTimeout(pendingVoiceTimeout);
+        pendingVoiceTimeout = null;
+        const unheard = pendingVoiceText;
+        pendingVoiceText = '';
+        if (unheard) say(`I couldn't reach my brain. I heard: ${unheard.slice(0, 80)}`);
+      }
+      setTimeout(() => connectBrain(), 5000);
+    };
   } catch (e) {}
 }
 connectBrain();
 
-function handleBrainCommand(msg) {
+function handleBrainMessage(msg) {
+  if (pendingVoiceTimeout) { clearTimeout(pendingVoiceTimeout); pendingVoiceTimeout = null; }
+  pendingVoiceText = '';
+  if (msg.type === 'EXECUTE_PLAN' || msg.type === 'PROPOSE_SKILL' || msg.ask_permission) {
+    showThought('Action request', 'I heard that request. App actions are not enabled yet, so nothing was tapped or sent.');
+    shinchan.setState('THINKING');
+    return;
+  }
   if (msg.reply) say(msg.reply, true);
   if (msg.emotion) shinchan.setState(msg.emotion);
-  if (msg.type === 'PROPOSE_SKILL' || msg.ask_permission) {
-    shinchan.PendingTap = msg.target_coords || { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
-    shinchan.setState('ASK_PERMISSION', msg.action_id || 'auto_1');
-  } else if (msg.type === 'EXECUTE_TAP' && msg.x !== undefined && msg.y !== undefined) {
-    shinchan.walkAndPoke(msg.x, msg.y);
-  }
 }
 
+window.reportAndroidTrace = (pkg, label, x, y) => {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'UI_TRACE', pkg, label, action: 'TAP', x, y }));
+  }
+};
+
+// Local + Online Voice Command Router
 window.onVoiceTranscript = (rawText) => {
   const text = (rawText || '').trim();
   if (!text) return;
-  const lower = text.toLowerCase();
+  showThought('Heard', text);
+  shinchan.setState('THINKING');
 
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'VOICE_COMMAND', text }));
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    showThought('Thinking...', 'One moment, I am figuring out what to say.');
+    pendingVoiceText = text;
+    if (ws.readyState === WebSocket.OPEN) transmitVoiceCommand(text);
+    else {
+      if (pendingVoiceTimeout) clearTimeout(pendingVoiceTimeout);
+      pendingVoiceTimeout = setTimeout(() => {
+        pendingVoiceTimeout = null;
+        pendingVoiceText = '';
+        say(`I haven't received a reply yet. I heard: ${text.slice(0, 70)}`);
+      }, 10000);
+    }
     return;
   }
 
-  if (lower.includes('dance') || lower.includes('buri') || lower.includes('naach')) {
-    say('Hehehe! Check out my signature Buri Buri wiggle dance!');
+  // Offline On-Device LAM Parser (Works even when laptop server is off!)
+  const lower = text.toLowerCase();
+  if (['gpay', 'google pay', 'phonepe', 'paytm', 'bhim', 'upi', 'bank', 'wallet', 'payment', 'send money', 'transfer money'].some((term) => lower.includes(term))) {
+    say('Arey nahi bro! Payment apps are locked for your safety!');
+    shinchan.setState('CONFUSED');
+    return;
+  }
+
+  if (lower.includes('whatsapp') || lower.includes('text ') || lower.includes('message ') || lower.startsWith('open ')) {
+    say('I heard your app request. I am still in voice-only mode, so I did not open or tap anything.');
+    return;
+  }
+
+  if (lower.includes('dance') || lower.includes('buri')) {
+    say('Buri Buri!! Watch my wiggle dance!');
     shinchan.setState('PROUD');
-  } else if (lower.includes('whatsapp') || lower.includes('message') || lower.includes('send')) {
-    say('Drafted your message! Tap 👍 ALLOW in my hand and I will press Send for you!');
-    shinchan.PendingTap = { x: window.innerWidth * 0.88, y: window.innerHeight * 0.90 };
-    shinchan.setState('ASK_PERMISSION', 'whatsapp_send');
-  } else if (lower.includes('scroll') || lower.includes('click') || lower.includes('tap') || lower.includes('poke')) {
-    const tx = window.innerWidth * 0.5;
-    const ty = window.innerHeight * 0.45;
-    say('Running to tap the screen for you right now!');
-    shinchan.walkAndPoke(tx, ty);
-  } else if (lower.includes('sleep') || lower.includes('so ja')) {
-    say('Oyasumi bro... wake me up when we ship code.');
-    shinchan.setState('SLEEPY');
-  } else {
-    say('Haan bro! Main sun raha hu: "' + text + '". Bol, kahan tap karu?');
-    shinchan.setState('PROUD');
+    return;
+  }
+
+  say('Haan bro! Heard: "' + text + '"!');
+  shinchan.setState('PROUD');
+};
+
+function transmitVoiceCommand(text) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (pendingVoiceTimeout) clearTimeout(pendingVoiceTimeout);
+  pendingVoiceText = text;
+  ws.send(JSON.stringify({ type: 'VOICE_COMMAND', text }));
+  pendingVoiceTimeout = setTimeout(() => {
+    pendingVoiceTimeout = null;
+    pendingVoiceText = '';
+    say(`I haven't received a reply yet. I heard: ${text.slice(0, 70)}`);
+  }, 10000);
+}
+
+window.onSystemEvent = (eventType, payload = {}) => {
+  if (eventType === 'WAKE_WORD') {
+    shinchan.setState('LISTENING');
+    showThought('Listening...', payload.heard ? `Heard: ${payload.heard}` : 'Go ahead, I am listening.', 6500);
   }
 };
 
-window.onSystemEvent = (eventType, payloadJson) => {
-  if (eventType === 'WAKE_WORD') {
-    shinchan.setState('LISTENING');
-    say('👂 Haan bro? Bol kya karna hai!', true);
-  } else if (eventType === 'UNLOCK') {
-    shinchan.setState('PROUD');
-    say('Yo welcome back! Ready to hustle?');
+window.addEventListener('message', (event) => {
+  const message = event.data;
+  if (!message || typeof message !== 'object') return;
+  if (message.type === 'VOICE_STATE') {
+    const state = String(message.state || 'IDLE');
+    if (state === 'LISTENING') { showThought('Listening...', 'Go ahead, I am listening.', 6500); shinchan.setState('LISTENING'); }
+    else if (state === 'THINKING') { showThought('Thinking...', 'One moment, I am figuring out what to say.'); shinchan.setState('THINKING'); }
+    else if (state === 'SPEAKING') shinchan.setState('TALKING');
   }
-};
+  if (message.type === 'VOICE_WAKE_WORD') window.onSystemEvent('WAKE_WORD', message);
+  if (message.type === 'VOICE_TRANSCRIPT') window.onVoiceTranscript(message.text || '');
+  if (message.type === 'VOICE_REPLY') showThought('Shinchan says', message.text || '');
+  if (message.type === 'VOICE_ERROR') { showThought('Voice', message.text || 'I could not hear that. Tap me to try again.'); shinchan.voiceLevel = 0; }
+  if (message.type === 'VOICE_INTERRUPTED') {
+    if (currentAudio) { currentAudio.pause(); currentAudio = null; }
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    shinchan.voiceLevel = 0;
+  }
+  if (message.type === 'VOICE_PROGRESS') {
+    if (message.event === 'onTtsStart') { shinchan.setState('TALKING'); shinchan.voiceLevel = 0.9; }
+    if (message.event === 'onTtsDone' || message.event === 'onTtsError') shinchan.voiceLevel = 0;
+  }
+});
 
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
@@ -136,36 +253,19 @@ window.addEventListener('pointerdown', (e) => {
     const hits = raycaster.intersectObjects([shinchan.approveCard, shinchan.rejectCard]);
     if (hits.length > 0) {
       if (hits[0].object.name === 'CARD_APPROVE') {
-        say('👍 Approved! Running to tap the button!');
-        const pt = shinchan.PendingTap || { x: window.innerWidth * 0.7, y: window.innerHeight * 0.5 };
+        say('👍 Approved! Tapping Send right now!');
+        const pt = shinchan.PendingTap || { x: window.innerWidth * 0.9, y: window.innerHeight * 0.9 };
         shinchan.walkAndPoke(pt.x, pt.y);
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'PERMISSION_FEEDBACK', approved: true, reward: 1.0 }));
-        }
       } else {
-        say('👎 Cancelled! Got it, I will not do that.');
+        say('👎 Cancelled! Main nahi bhej raha.');
         shinchan.setState('CONFUSED');
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'PERMISSION_FEEDBACK', approved: false, reward: -1.0 }));
+        if (window.AndroidBridge && window.AndroidBridge.setInteractive) {
+          window.AndroidBridge.setInteractive(false);
         }
       }
       return;
     }
   }
-
-  if (shinchan.model) {
-    const modelHits = raycaster.intersectObject(shinchan.model, true);
-    if (modelHits.length > 0) {
-      shinchan.setState('LISTENING');
-      say('👂 Listening... Speak your command!');
-      if (window.AndroidBridge && window.AndroidBridge.startListeningNow) {
-        window.AndroidBridge.startListeningNow();
-      }
-      return;
-    }
-  }
-
-  shinchan.walkAndPoke(e.clientX, e.clientY);
 });
 
 window.addEventListener('resize', () => {
