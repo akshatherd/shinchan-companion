@@ -9,6 +9,7 @@ class AndroidWebBridge(private val service: OverlayCompanionService) {
     @JavascriptInterface fun reportPageTap(x: Float, y: Float) { service.recordPageTap(x, y) }
     @JavascriptInterface fun getBrainServerUrl(): String = service.brainServerUrl()
     @JavascriptInterface fun speak(text: String): Boolean = service.speakNative(text)
+    @JavascriptInterface fun requestAIReply(text: String): Boolean = service.requestStandaloneReply(text)
     @JavascriptInterface fun beginWebSpeech() { service.beginExternalSpeech() }
     @JavascriptInterface fun finishWebSpeech() { service.finishExternalSpeech() }
     @JavascriptInterface fun confirmTap(x: Float, y: Float) {

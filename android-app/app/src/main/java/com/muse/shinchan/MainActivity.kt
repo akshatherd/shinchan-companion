@@ -100,6 +100,35 @@ class MainActivity : AppCompatActivity() {
         checklistRow(content, "Accessibility service", "accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         checklistRow(content, "Notifications", "notifications") { requestNotifications() }
         checklistRow(content, "Microphone", "microphone") { permissionRequest.launch(Manifest.permission.RECORD_AUDIO) }
+        val wakeWordToggle = CheckBox(this).apply {
+            text = "Hands-free wake word: listen for ‘Shinchan’"
+            isChecked = prefs.getBoolean("handsFreeWakeWord", false)
+        }
+        content.addView(wakeWordToggle)
+        content.addView(label("Optional: while Shinchan is running, the microphone stays active. Say ‘Shinchan’ followed by your question. Android shows its microphone indicator and ongoing notification.", 13f))
+        wakeWordToggle.setOnCheckedChangeListener { button, enabled ->
+            if (enabled && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                button.post { button.isChecked = false }
+                Toast.makeText(this, "Enable Microphone permission first, then turn on wake word.", Toast.LENGTH_LONG).show()
+                permissionRequest.launch(Manifest.permission.RECORD_AUDIO)
+                return@setOnCheckedChangeListener
+            }
+            if (enabled && !Settings.canDrawOverlays(this)) {
+                button.post { button.isChecked = false }
+                Toast.makeText(this, "Allow display over other apps, then enable wake word again.", Toast.LENGTH_LONG).show()
+                openOverlaySettings()
+                return@setOnCheckedChangeListener
+            }
+            prefs.edit().putBoolean("handsFreeWakeWord", enabled).apply()
+            if (enabled) {
+                val action = OverlayCompanionService.ACTION_ENABLE_WAKE_WORD
+                startForegroundService(this, Intent(this, OverlayCompanionService::class.java).setAction(action))
+                Toast.makeText(this, "Wake word enabled. Say ‘Shinchan’ followed by your question.", Toast.LENGTH_LONG).show()
+            } else {
+                OverlayHolder.service?.setHandsFreeWakeWord(false)
+                Toast.makeText(this, "Hands-free wake word disabled.", Toast.LENGTH_SHORT).show()
+            }
+        }
         checklistRow(content, "Battery optimization", "battery") { openBatterySettings() }
         checklistRow(content, "Server connection", "server") { testConnection() }
 
@@ -125,7 +154,7 @@ class MainActivity : AppCompatActivity() {
         statusText = label("Offline mode is available.", 14f, true)
         content.addView(statusText)
 
-        content.addView(section("Standalone AI fallback"))
+        content.addView(section("Conversational AI"))
         val provider = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Gemini", "OpenAI"))
             setSelection(if (prefs.getString("llmProvider", "Gemini") == "OpenAI") 1 else 0)
@@ -138,10 +167,10 @@ class MainActivity : AppCompatActivity() {
             setText(prefs.getString("llmApiKey", ""))
         }
         content.addView(apiKey, matchWrap())
-        content.addView(label("Used on this device when the brain server is offline. Leave blank for private on-device Hinglish replies.", 13f))
+        content.addView(label("Optional for natural voice replies. Chat text is sent directly from this phone to the selected provider. Leave blank to use the brain server's simpler reply.", 13f))
         content.addView(button("Save AI fallback settings") {
             prefs.edit().putString("llmProvider", provider.selectedItem.toString()).putString("llmApiKey", apiKey.text.toString().trim()).apply()
-            Toast.makeText(this, "AI fallback settings saved", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Conversational AI settings saved", Toast.LENGTH_SHORT).show()
         })
 
         content.addView(section("Compact overlay size"))
@@ -294,7 +323,9 @@ class MainActivity : AppCompatActivity() {
     private fun summon() {
         saveServerUrl() ?: return
         if (!Settings.canDrawOverlays(this)) { openOverlaySettings(); Toast.makeText(this, "Allow display over other apps, then return and Summon again.", Toast.LENGTH_LONG).show(); return }
-        startForegroundService(this, Intent(this, OverlayCompanionService::class.java))
+        val intent = Intent(this, OverlayCompanionService::class.java)
+        if (prefs.getBoolean("handsFreeWakeWord", false)) intent.action = OverlayCompanionService.ACTION_ENABLE_WAKE_WORD
+        startForegroundService(this, intent)
     }
 
     private fun stopShinchan() {

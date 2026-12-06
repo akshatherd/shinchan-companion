@@ -1,5 +1,13 @@
 # Changelog
 
+## Hands-free voice conversations
+
+- Added an explicit **Hands-free wake word** toggle to MainActivity. When enabled, the foreground companion listens for “Shinchan” and accepts a request spoken with the wake word; saying only “Shinchan” opens a short follow-up listening window.
+- Added Android microphone foreground-service typing and recognition-service package visibility, plus a persistent notification that clearly indicates when wake-word listening is enabled. Turning the toggle off or stopping Shinchan ends wake-word listening.
+- Wake-word recognition ignores unrelated speech, retries recoverable recognizer interruptions, accepts “Shin Chan” spacing variants, and returns to wake-word listening after a reply. Tap-to-talk remains available when hands-free listening is off.
+- Added a brief overlay bubble confirming when hands-free voice is enabled or disabled.
+- Connected the saved Gemini/OpenAI key to natural voice conversations. Phone-action phrases still go through the brain WebSocket; ordinary conversation uses the selected provider and falls back to the server/local reply if no key is saved or a provider request fails.
+
 ## Clean compact Android overlay
 
 - Added explicit `?mode=overlay` and `?mode=debug` page modes. The floating page removes the developer panel and action menu from its DOM, hides textual diagnostics, and keeps the document/WebView background transparent.

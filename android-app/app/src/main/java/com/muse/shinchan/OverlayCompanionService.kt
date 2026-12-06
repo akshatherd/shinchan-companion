@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.BroadcastReceiver
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -88,7 +89,10 @@ class OverlayCompanionService : LifecycleService() {
     @Volatile private var voiceState = VoiceState.IDLE
     @Volatile private var followUpDeadline = 0L
     @Volatile private var activeRecognitionIsFollowUp = false
+    @Volatile private var handsFreeWakeWordEnabled = false
+    @Volatile private var activeRecognitionIsWakeWord = false
     private var speechRetry: Runnable? = null
+    private var wakeWordRetry: Runnable? = null
     private var speechSessionId = 0L
     @Volatile private var pendingActionPlan: JSONObject? = null
     @Volatile private var actionInProgress = false
@@ -113,7 +117,8 @@ class OverlayCompanionService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, notification())
+        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(NOTIFICATION_ID, notification())
         if (!android.provider.Settings.canDrawOverlays(this)) {
             startFailed = true
             MuseLog.write(this, "Overlay permission missing; returning to onboarding")
@@ -178,7 +183,58 @@ class OverlayCompanionService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            ACTION_ENABLE_WAKE_WORD -> setHandsFreeWakeWord(true)
+            ACTION_DISABLE_WAKE_WORD -> setHandsFreeWakeWord(false)
+        }
         return if (startFailed) START_NOT_STICKY else START_STICKY
+    }
+
+    fun setHandsFreeWakeWord(enabled: Boolean) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            idleHandler.post { setHandsFreeWakeWord(enabled) }
+            return
+        }
+        if (!enabled) {
+            handsFreeWakeWordEnabled = false
+            getSharedPreferences("muse", MODE_PRIVATE).edit().putBoolean("handsFreeWakeWord", false).apply()
+            wakeWordRetry?.let(idleHandler::removeCallbacks)
+            wakeWordRetry = null
+            if (activeRecognitionIsWakeWord) {
+                disposeSpeechRecognizer(cancel = true)
+                activeRecognitionIsWakeWord = false
+                voiceState = VoiceState.IDLE
+            }
+            MuseLog.writeTagged(this, "SHN_STT", "hands-free wake word disabled")
+            postToPage(JSONObject().put("type", "VOICE_WAKE_STATUS").put("enabled", false))
+            if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || !SpeechRecognizer.isRecognitionAvailable(this)) {
+            handsFreeWakeWordEnabled = false
+            getSharedPreferences("muse", MODE_PRIVATE).edit().putBoolean("handsFreeWakeWord", false).apply()
+            MuseLog.writeTagged(this, "SHN_STT", "wake word not started: microphone permission or speech recognition service unavailable")
+            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "Enable Microphone permission and install or enable Android speech recognition to use wake word."))
+            return
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val serviceTypes = if (Build.VERSION.SDK_INT >= 34) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                startForeground(NOTIFICATION_ID, notification(), serviceTypes)
+            }
+            handsFreeWakeWordEnabled = true
+            if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+            MuseLog.writeTagged(this, "SHN_STT", "hands-free wake word enabled; active until disabled or Shinchan is stopped")
+            postToPage(JSONObject().put("type", "VOICE_WAKE_STATUS").put("enabled", true))
+            if (voiceState == VoiceState.IDLE) startWakeWordListening()
+        } catch (error: Exception) {
+            handsFreeWakeWordEnabled = false
+            getSharedPreferences("muse", MODE_PRIVATE).edit().putBoolean("handsFreeWakeWord", false).apply()
+            MuseLog.writeTagged(this, "SHN_STT", "could not activate microphone foreground mode: ${error.message}", error)
+            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "Android could not start hands-free microphone mode. Start Shinchan from its app screen and try again."))
+        }
     }
 
     private fun createWebView() {
@@ -375,7 +431,7 @@ class OverlayCompanionService : LifecycleService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("Shinchan MUSE is active")
-            .setContentText("Tap Stop Shinchan to close the floating companion")
+            .setContentText(if (handsFreeWakeWordEnabled) "Wake word on: say Shinchan to talk · Tap Stop to close" else "Tap Stop Shinchan to close the floating companion")
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Shinchan", stopIntent)
             .setOngoing(true)
@@ -516,9 +572,9 @@ class OverlayCompanionService : LifecycleService() {
         }
     }
 
-    fun startVoiceInput(isFollowUp: Boolean = false) {
+    fun startVoiceInput(isFollowUp: Boolean = false, isWakeCapture: Boolean = false) {
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            idleHandler.post { startVoiceInput(isFollowUp) }
+            idleHandler.post { startVoiceInput(isFollowUp, isWakeCapture) }
             return
         }
         lastActivityAt = System.currentTimeMillis()
@@ -550,18 +606,27 @@ class OverlayCompanionService : LifecycleService() {
         try {
             activeRecognitionIsFollowUp = isFollowUp
             voiceState = VoiceState.LISTENING
-            postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "LISTENING"))
-            MuseLog.writeTagged(this, "SHN_STT", "starting one-shot recognition followUp=$isFollowUp")
+            if (!isWakeCapture) postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "LISTENING"))
+            activeRecognitionIsWakeWord = isWakeCapture
+            MuseLog.writeTagged(this, "SHN_STT", "starting one-shot recognition followUp=$isFollowUp wakeCapture=$isWakeCapture")
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: android.os.Bundle?) {
                         voiceState = VoiceState.LISTENING
-                        dispatchAutonomyEvent(JSONObject().put("type", "LISTENING").put("followUp", isFollowUp))
+                        if (!isWakeCapture) {
+                            postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "LISTENING"))
+                            dispatchAutonomyEvent(JSONObject().put("type", "LISTENING").put("followUp", isFollowUp))
+                        }
                     }
                     override fun onResults(results: android.os.Bundle?) {
                         val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                         disposeSpeechRecognizer(cancel = false)
-                        if (spoken.isBlank()) onRecognitionFailure(SpeechRecognizer.ERROR_NO_MATCH, isFollowUp)
+                        activeRecognitionIsWakeWord = false
+                        if (spoken.isBlank()) onRecognitionFailure(SpeechRecognizer.ERROR_NO_MATCH, isFollowUp, isWakeCapture)
+                        else if (isWakeCapture && !hasWakePhrase(spoken)) {
+                            voiceState = VoiceState.IDLE
+                            scheduleWakeWordRetry(450L)
+                        }
                         else {
                             if (isFollowUp) closeFollowUpWindow()
                             handleUtterance(spoken)
@@ -569,7 +634,8 @@ class OverlayCompanionService : LifecycleService() {
                     }
                     override fun onError(error: Int) {
                         disposeSpeechRecognizer(cancel = false)
-                        onRecognitionFailure(error, isFollowUp)
+                        activeRecognitionIsWakeWord = false
+                        onRecognitionFailure(error, isFollowUp, isWakeCapture)
                     }
                     override fun onBeginningOfSpeech() { }
                     override fun onRmsChanged(rmsdB: Float) { }
@@ -578,17 +644,24 @@ class OverlayCompanionService : LifecycleService() {
                     override fun onPartialResults(partialResults: android.os.Bundle?) { }
                     override fun onEvent(eventType: Int, params: android.os.Bundle?) { }
                 })
-                startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply { putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM); putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN"); putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to Shinchan") })
+                startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, if (isWakeCapture) "Say Shinchan to talk" else "Talk to Shinchan")
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                })
             }
         } catch (error: Exception) {
             disposeSpeechRecognizer(cancel = true)
+            activeRecognitionIsWakeWord = false
             voiceState = VoiceState.IDLE
             MuseLog.writeTagged(this, "SHN_STT", "could not start recognition: ${error.message}", error)
-            postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "I couldn't start listening. Tap me to try again."))
+            if (isWakeCapture && handsFreeWakeWordEnabled) scheduleWakeWordRetry(SPEECH_RETRY_MS)
+            else postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", "I couldn't start listening. Tap me to try again."))
         }
     }
 
-    private fun onRecognitionFailure(error: Int, wasFollowUp: Boolean) {
+    private fun onRecognitionFailure(error: Int, wasFollowUp: Boolean, wasWakeCapture: Boolean = false) {
         val now = System.currentTimeMillis()
         val retryable = error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
         val labels = mapOf(
@@ -604,7 +677,14 @@ class OverlayCompanionService : LifecycleService() {
         )
         MuseLog.writeTagged(this, "SHN_STT", "recognition error=${labels[error] ?: "code $error"}; followUp=$wasFollowUp")
         voiceState = VoiceState.IDLE
-        if (wasFollowUp && retryable && followUpListening && now + SPEECH_RETRY_MS < followUpDeadline) {
+        if (wasWakeCapture && handsFreeWakeWordEnabled && error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && error != SpeechRecognizer.ERROR_AUDIO) {
+            val retryDelay = when (error) {
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 5_000L
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_SERVER -> SPEECH_RETRY_MS
+                else -> 900L
+            }
+            scheduleWakeWordRetry(retryDelay)
+        } else if (wasFollowUp && retryable && followUpListening && now + SPEECH_RETRY_MS < followUpDeadline) {
             scheduleFollowUpRetry()
         } else {
             if (wasFollowUp) closeFollowUpWindow()
@@ -616,6 +696,12 @@ class OverlayCompanionService : LifecycleService() {
                 else -> "I couldn't hear that clearly. Tap Shinchan to try again."
             }
             postToPage(JSONObject().put("type", "VOICE_ERROR").put("text", message))
+            if (wasWakeCapture && (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || error == SpeechRecognizer.ERROR_AUDIO)) {
+                handsFreeWakeWordEnabled = false
+                getSharedPreferences("muse", MODE_PRIVATE).edit().putBoolean("handsFreeWakeWord", false).apply()
+                postToPage(JSONObject().put("type", "VOICE_WAKE_STATUS").put("enabled", false))
+                if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
+            }
         }
     }
 
@@ -624,6 +710,23 @@ class OverlayCompanionService : LifecycleService() {
         speechRecognizer = null
         runCatching { if (cancel) recognizer.cancel() }
         runCatching { recognizer.destroy() }
+    }
+
+    private fun hasWakePhrase(text: String): Boolean = Regex("^(?:hey\\s+)?shin\\s*chan\\b", RegexOption.IGNORE_CASE).containsMatchIn(text.trim())
+
+    private fun startWakeWordListening() {
+        if (!handsFreeWakeWordEnabled || voiceState != VoiceState.IDLE || activeRecognitionIsWakeWord) return
+        startVoiceInput(isWakeCapture = true)
+    }
+
+    private fun scheduleWakeWordRetry(delayMs: Long) {
+        if (!handsFreeWakeWordEnabled) return
+        wakeWordRetry?.let(idleHandler::removeCallbacks)
+        wakeWordRetry = Runnable {
+            wakeWordRetry = null
+            startWakeWordListening()
+        }
+        idleHandler.postDelayed(wakeWordRetry!!, delayMs)
     }
 
     private fun openFollowUpWindow() {
@@ -635,6 +738,7 @@ class OverlayCompanionService : LifecycleService() {
             closeFollowUpWindow()
             voiceState = VoiceState.IDLE
             postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "IDLE"))
+            startWakeWordListening()
         }
         idleHandler.postDelayed(followUpTimeout!!, FOLLOW_UP_WINDOW_MS)
         speechRetry = Runnable { speechRetry = null; if (followUpListening) startVoiceInput(isFollowUp = true) }
@@ -665,7 +769,7 @@ class OverlayCompanionService : LifecycleService() {
         closeFollowUpWindow()
         voiceState = VoiceState.THINKING
         postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "THINKING"))
-        val match = Regex("^(?:hey\\s+)?shinchan\\b[\\s,!.:-]*(.*)$", RegexOption.IGNORE_CASE).matchEntire(text.trim())
+        val match = Regex("^(?:hey\\s+)?shin\\s*chan\\b[\\s,!.:-]*(.*)$", RegexOption.IGNORE_CASE).matchEntire(text.trim())
         val command = if (match != null) match.groupValues[1].trim() else text.trim()
         if (match != null) {
             postToPage(JSONObject().put("type", "VOICE_WAKE_WORD").put("heard", text))
@@ -674,6 +778,8 @@ class OverlayCompanionService : LifecycleService() {
         postToPage(JSONObject().put("type", "VOICE_TRANSCRIPT").put("text", command).put("heard", text))
         MuseLog.writeTagged(this, "SHN_STT", "transcript delivered to page (${command.length} chars)")
         if (command.isBlank() && match != null) {
+            voiceState = VoiceState.IDLE
+            postToPage(JSONObject().put("type", "VOICE_STATE").put("state", "LISTENING"))
             followUpListening = true
             followUpDeadline = System.currentTimeMillis() + FOLLOW_UP_WINDOW_MS
             speechRetry = Runnable { speechRetry = null; if (followUpListening) startVoiceInput(isFollowUp = true) }
@@ -702,10 +808,10 @@ class OverlayCompanionService : LifecycleService() {
         }
     }
 
-    private fun requestStandaloneReply(userText: String) {
+    fun requestStandaloneReply(userText: String): Boolean {
         val prefs = getSharedPreferences("muse", MODE_PRIVATE)
         val apiKey = prefs.getString("llmApiKey", "").orEmpty().trim()
-        if (apiKey.isBlank()) { speakReply(localReply(userText)); return }
+        if (apiKey.isBlank()) return false
         val provider = prefs.getString("llmProvider", "Gemini") ?: "Gemini"
         val mediaType = "application/json; charset=utf-8".toMediaType()
         val request = if (provider == "OpenAI") {
@@ -717,9 +823,9 @@ class OverlayCompanionService : LifecycleService() {
         } else {
             val instruction = JSONObject().put("parts", org.json.JSONArray().put(JSONObject().put("text", "You are Shinchan, a playful, kind cartoon friend. Reply in concise Hinglish or English, under 35 words.")))
             val contents = org.json.JSONArray().put(JSONObject().put("parts", org.json.JSONArray().put(JSONObject().put("text", userText))))
-            val body = JSONObject().put("system_instruction", instruction).put("contents", contents).toString()
-            val encodedKey = java.net.URLEncoder.encode(apiKey, "UTF-8")
-            Request.Builder().url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$encodedKey").post(body.toRequestBody(mediaType)).build()
+            val body = JSONObject().put("systemInstruction", instruction).put("contents", contents).toString()
+            Request.Builder().url("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")
+                .header("x-goog-api-key", apiKey).post(body.toRequestBody(mediaType)).build()
         }
         llmClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, error: IOException) { MuseLog.write(this@OverlayCompanionService, "Standalone AI request failed: ${error.message}"); speakReply(localReply(userText)) }
@@ -735,6 +841,8 @@ class OverlayCompanionService : LifecycleService() {
                 }
             }
         })
+        MuseLog.writeTagged(this, "SHN_AI", "standalone conversation request started using $provider")
+        return true
     }
 
     private fun speakReply(text: String) {
@@ -864,13 +972,20 @@ class OverlayCompanionService : LifecycleService() {
         sendJson(JSONObject().put("type", "TAP_RESULT").put("success", completed).put("reward", if (completed) 1.0 else -1.0))
     }
 
-    fun stopShinchan() { stopRoutine(); stopSelf() }
+    fun stopShinchan() {
+        handsFreeWakeWordEnabled = false
+        getSharedPreferences("muse", MODE_PRIVATE).edit().putBoolean("handsFreeWakeWord", false).apply()
+        stopRoutine()
+        stopSelf()
+    }
 
     override fun onDestroy() {
         MuseLog.write(this, "Overlay service stopped")
         OverlayHolder.service = null
         BrainSocket.close()
         idleHandler.removeCallbacksAndMessages(null)
+        handsFreeWakeWordEnabled = false
+        wakeWordRetry = null
         disposeSpeechRecognizer(cancel = true)
         closeFollowUpWindow()
         runCatching { unregisterReceiver(systemEvents) }
@@ -897,6 +1012,8 @@ class OverlayCompanionService : LifecycleService() {
         private const val SPEECH_RETRY_MS = 2_200L
         private const val FOLLOW_UP_WINDOW_MS = 6_000L
         const val ACTION_STOP = "com.muse.shinchan.STOP"
+        const val ACTION_ENABLE_WAKE_WORD = "com.muse.shinchan.ENABLE_WAKE_WORD"
+        const val ACTION_DISABLE_WAKE_WORD = "com.muse.shinchan.DISABLE_WAKE_WORD"
         const val ACTION_OVERLAY_MENU = "com.muse.shinchan.OVERLAY_MENU"
         const val DEFAULT_WIDTH_DP = 180
         const val DEFAULT_HEIGHT_DP = 240

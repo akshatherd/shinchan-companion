@@ -160,6 +160,18 @@ window.onVoiceTranscript = (rawText) => {
   showThought('Heard', text);
   shinchan.setState('THINKING');
 
+  const requestsPhoneAction = /\b(open|launch|tap|click|press|send|message|post|navigate)\b/i.test(text);
+  if (!requestsPhoneAction && window.AndroidBridge?.requestAIReply) {
+    try {
+      if (window.AndroidBridge.requestAIReply(text) === true) {
+        showThought('Thinking...', 'One moment, I am thinking of a reply.');
+        return;
+      }
+    } catch (error) {
+      console.warn('On-device AI request could not start:', error);
+    }
+  }
+
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     showThought('Thinking...', 'One moment, I am figuring out what to say.');
     pendingVoiceText = text;
@@ -229,6 +241,9 @@ window.addEventListener('message', (event) => {
   if (message.type === 'VOICE_WAKE_WORD') window.onSystemEvent('WAKE_WORD', message);
   if (message.type === 'VOICE_TRANSCRIPT') window.onVoiceTranscript(message.text || '');
   if (message.type === 'VOICE_REPLY') showThought('Shinchan says', message.text || '');
+  if (message.type === 'VOICE_WAKE_STATUS') {
+    showThought(message.enabled ? 'Hands-free voice is on' : 'Hands-free voice is off', message.enabled ? 'Say “Shinchan” followed by your question.' : 'Tap Shinchan whenever you want to talk.', 5000);
+  }
   if (message.type === 'VOICE_ERROR') { showThought('Voice', message.text || 'I could not hear that. Tap me to try again.'); shinchan.voiceLevel = 0; }
   if (message.type === 'VOICE_INTERRUPTED') {
     if (currentAudio) { currentAudio.pause(); currentAudio = null; }
