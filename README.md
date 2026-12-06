@@ -11,12 +11,12 @@ Shinchan MUSE contains a transparent Three.js companion, a local FastAPI brain s
 
 ## Start the brain server
 
-Run `brain-server/run-server.bat` on Windows or `sh brain-server/run-server.sh` on macOS/Linux. The script creates `.venv`, installs pinned requirements, copies `.env.example` to `.env` if needed, and starts FastAPI at `http://0.0.0.0:8000`. Check `http://127.0.0.1:8000/health` or open `/docs` in a browser. With no Gemini or Groq key, the server logs that offline friend replies are active. Put an optional key in `brain-server/.env` to enable provider-backed chat.
+On Windows, double-click `start-brain-server.bat` from the repository root, or run `brain-server/run-server.bat`. On macOS/Linux, run `sh brain-server/run-server.sh`. These scripts enter `brain-server/`, repair a stale virtual environment, install requirements, and start FastAPI at `http://0.0.0.0:8000`. Check `http://127.0.0.1:8000/health` in a browser. If you manually run Uvicorn, first change directory to `brain-server`; `main.py` is in that directory, not the repository root. The app attempts the saved WebSocket URL when its setup screen opens and reconnects while the server is running. The app cannot start a server process on your computer by itself.
 
 ## Connect the phone
 
 - Android emulator: `ws://10.0.2.2:8000/ws/companion`
-- Physical phone on the same Wi-Fi: `ws://<computer-LAN-IP>:8000/ws/companion`; allow TCP port 8000 through the computer firewall.
+- Physical phone on the same Wi-Fi: `ws://<computer-LAN-IP>:8000/ws/companion`; allow TCP port 8000 through the computer firewall. A phone on mobile data cannot reach a private LAN address.
 - USB: run `adb reverse tcp:8000 tcp:8000`, then use `ws://localhost:8000/ws/companion`.
 
 The app checks `/health`, reconnects its WebSocket with backoff, and remains usable in offline mode. Plain `ws://` is intended for trusted local networks; use `wss://` when traffic crosses an untrusted network.

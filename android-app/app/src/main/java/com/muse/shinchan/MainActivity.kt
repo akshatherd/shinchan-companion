@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        BrainSocket.connect(applicationContext)
         refreshChecklist()
         refreshJob?.cancel()
         refreshJob = scope.launch { while (true) { refreshChecklist(); delay(1500) } }

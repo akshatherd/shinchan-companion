@@ -14,7 +14,7 @@
 
 ## Start the server
 
-1. On the computer, run `brain-server/run-server.bat` (Windows) or `sh brain-server/run-server.sh` (macOS/Linux). The first run creates a Python virtual environment, installs pinned packages, and starts the server on port 8000.
+1. On Windows, double-click `start-brain-server.bat` at the repository root, or run `brain-server/run-server.bat`. On macOS/Linux, run `sh brain-server/run-server.sh`. Keep this terminal open while testing. These scripts enter `brain-server/`, repair a stale Python virtual environment, install packages, and start the backend.
 2. Check `http://127.0.0.1:8000/health` in a browser. It should return JSON with `"status":"ok"`. Interactive API docs are at `http://127.0.0.1:8000/docs`.
 3. Optional: put `GEMINI_API_KEY` or `GROQ_API_KEY` in `brain-server/.env`. Without either key, the server logs that offline replies are enabled and continues to run.
 
@@ -23,7 +23,7 @@
 - **Emulator:** use `ws://10.0.2.2:8000/ws/companion`.
 - **Phone over Wi-Fi:** connect phone and computer to the same network, set the URL to `ws://<computer-LAN-IP>:8000/ws/companion`, and allow inbound TCP 8000 through the computer firewall. Find the LAN IP with `ipconfig` on Windows or `ip addr` on Linux.
 - **Phone over USB:** enable USB debugging, connect the phone, then run `adb reverse tcp:8000 tcp:8000`. Set the app URL to `ws://localhost:8000/ws/companion`.
-- In the app, tap **Test Connection**. The checklist's server row should turn green. The overlay stays usable offline and shows a “can't reach my brain” bubble when the server is unavailable.
+- The app attempts the saved URL automatically when its setup screen opens and reconnects while the backend runs. Tap **Test Connection** to verify `/health`; the server checklist row should turn green. The Android app cannot start a process on your computer by itself.
 
 ## Android permissions and self-test
 
@@ -45,7 +45,10 @@
 7. **Accessibility switch is disabled/greyed out:** open App Info > ⋮ > **Allow restricted settings**, then reopen Accessibility settings. This is an Android sideloading restriction.
 8. **Server row stays red on a physical phone:** do not use `127.0.0.1` or `10.0.2.2` over Wi-Fi. Use the computer's LAN IP, same Wi-Fi, open TCP 8000 in the firewall, and check `/health` on the computer.
 9. **USB connection fails:** verify `adb devices` lists the phone, run `adb reverse tcp:8000 tcp:8000` again after reconnecting the cable, and use the exact `ws://localhost:8000/ws/companion` URL.
-10. **Self-test fails, microphone is silent, or Android stops the overlay:** verify the matching Accessibility/Microphone/Notification permission, check the in-app Recent diagnostics and Logcat tag `ShinchanMUSE`, disable battery optimization for testing, then restart the service.
+10. **Uvicorn says `Could not import module "main"`:** Uvicorn was started from the repository root, but `main.py` is under `brain-server/`. Stop it with Ctrl+C and run `start-brain-server.bat` from the root (or `run-server.bat` from `brain-server/`). For a manual command, first run `cd brain-server`, then `python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload`.
+11. **Port 8000 is already in use:** start the backend on another port with `$env:MUSE_PORT=8765; .\\start-brain-server.bat` in PowerShell, then set the app URL to `ws://<computer-LAN-IP>:8765/ws/companion` (or use `adb reverse tcp:8765 tcp:8765` and `ws://localhost:8765/ws/companion`).
+12. **Phone stays on “Connecting”:** the phone and computer must be on the same Wi-Fi for a private LAN IP. Enter the computer's current IPv4 from `ipconfig`; do not use an old address, `127.0.0.1`, or `10.0.2.2` for a physical phone over Wi-Fi. If the phone is on 4G/5G, switch it to that Wi-Fi or use USB `adb reverse`. If `http://<computer-ip>:8000/health` does not open in the phone browser, allow inbound TCP on the configured backend port in Windows Firewall.
+13. **Self-test fails, microphone is silent, or Android stops the overlay:** verify the matching Accessibility/Microphone/Notification permission, check the in-app Recent diagnostics and Logcat tag `ShinchanMUSE`, disable battery optimization for testing, then restart the service.
 
 ## Diagnostics
 
